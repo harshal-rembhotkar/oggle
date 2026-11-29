@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/oggle-core", "crates/oggle-transport", "crates/oggle-cli"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/harshal-rembhotkar/oggle"
+
+[workspace.dependencies]
+oggle-core = { path = "crates/oggle-core" }
+opusic-sys = "0.7"
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hound = "3.5"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+ogg = "0.9"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.bench]
+debug = true

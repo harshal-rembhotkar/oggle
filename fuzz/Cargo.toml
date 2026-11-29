@@ -1,0 +1,26 @@
+[package]
+name = "oggle-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oggle-core = { path = "../crates/oggle-core" }
+
+[[bin]]
+name = "demux"
+path = "fuzz_targets/demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opus_head"
+path = "fuzz_targets/opus_head.rs"
+test = false
+doc = false
+bench = false
