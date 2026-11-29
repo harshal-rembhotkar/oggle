@@ -2,11 +2,15 @@ use std::io::{self, Write};
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use oggle_core::audio::{Channels, FrameDuration, MAX_OPUS_PACKET, SampleRate};
+use oggle_core::chunker::{Chunker, ChunkerConfig};
 use oggle_core::codec::{Decoder, Encoder, EncoderConfig};
+use oggle_core::jitter::{JitterBuffer, JitterConfig};
+use oggle_core::metrics::LatencyHistogram;
 use oggle_core::ogg::{DemuxConfig, Demuxer, Muxer, PagePolicy, crc};
 use oggle_core::packet::{PacketHeader, decode_wire_packet, encode_wire_packet};
 use oggle_core::resample::Resampler;
 use oggle_core::ring::{MAX_SLOT_BYTES, PacketFlags, PacketSlot, spsc_ring};
+use oggle_core::vad::{EnergyVad, SpectralVad, Vad, VadMode};
 
 struct NullSink;
 impl Write for NullSink {
@@ -152,11 +156,68 @@ fn bench_ring_and_wire(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_pipeline_stages(c: &mut Criterion) {
+    let mut group = c.benchmark_group("pipeline_20ms");
+    let frame = sine_i16(SampleRate::Hz16000, 320);
+    let payload = [0x08u8; 80];
+
+    let mut jb = JitterBuffer::new(JitterConfig::default());
+    let mut seq = 0u32;
+    group.bench_function("jitter_push_pop", |b| {
+        b.iter(|| {
+            let now = u64::from(seq) * 20_000;
+            jb.push(
+                seq,
+                u64::from(seq) * 960,
+                PacketFlags::default(),
+                black_box(&payload),
+                now,
+            );
+            let act = jb.pop(now);
+            black_box(&act);
+            seq = seq.wrapping_add(1);
+        });
+    });
+
+    let mut evad = EnergyVad::default();
+    group.bench_function("vad_energy", |b| {
+        b.iter(|| black_box(evad.speech_probability(black_box(&frame))));
+    });
+
+    let mut svad = SpectralVad::new(VadMode::LowBitrate);
+    group.bench_function("vad_spectral", |b| {
+        b.iter(|| black_box(svad.speech_probability(black_box(&frame))));
+    });
+
+    let mut chunker = Chunker::new(
+        SpectralVad::new(VadMode::LowBitrate),
+        ChunkerConfig::default(),
+    );
+    group.bench_function("chunker_push_frame", |b| {
+        b.iter(|| {
+            chunker.push_frame(black_box(&frame), |seg| {
+                black_box(seg.samples_16k.len());
+            });
+        });
+    });
+
+    let mut hist = LatencyHistogram::new();
+    let mut v = 100u64;
+    group.bench_function("histogram_record", |b| {
+        b.iter(|| {
+            v = (v.wrapping_mul(1664525) + 1013904223) & 0xFFFF;
+            hist.record_us(black_box(v));
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_ogg,
     bench_codec,
     bench_resample,
-    bench_ring_and_wire
+    bench_ring_and_wire,
+    bench_pipeline_stages
 );
 criterion_main!(benches);

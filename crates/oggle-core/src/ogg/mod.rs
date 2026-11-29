@@ -24,12 +24,4 @@ pub enum OggError {
     /// A packet was submitted after the end-of-stream page was written.
     #[error("packet written after end of stream")]
     StreamEnded,
-    /// A packet is larger than the muxer's configured maximum.
-    #[error("packet of {len} bytes exceeds the maximum of {max}")]
-    PacketTooLarge {
-        /// Packet length.
-        len: usize,
-        /// Configured maximum.
-        max: usize,
-    },
 }

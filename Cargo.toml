@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/oggle-core", "crates/oggle-transport", "crates/oggle-cli"]
+members = ["crates/oggle-core", "crates/oggle-transport", "crates/oggle-cli", "examples"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ repository = "https://github.com/harshal-rembhotkar/oggle"
 
 [workspace.dependencies]
 oggle-core = { path = "crates/oggle-core" }
+oggle-transport = { path = "crates/oggle-transport" }
 opusic-sys = "0.7"
 thiserror = "2"
 anyhow = "1"

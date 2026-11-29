@@ -18,7 +18,7 @@ Each milestone ends with: tests green, clippy clean, docs updated, a short entry
       no-allocation test, cargo-fuzz targets
 - [x] Criterion benches: CRC, mux, demux, encode, decode, resample
 
-## M2 — Streaming encoder/decoder ✅ (current)
+## M2 — Streaming encoder/decoder ✅
 
 - [x] Lock-free SPSC ring buffers (`spsc_ring` for samples and fixed-size `PacketSlot`s)
 - [x] `StreamEncoder`: arbitrary-size PCM pushes → 20 ms packets with seq + 48 kHz timestamp
@@ -28,39 +28,36 @@ Each milestone ends with: tests green, clippy clean, docs updated, a short entry
 - [x] 16-byte wire header for UDP/datagram packets (magic, version/flags, seq u32, timestamp 48k)
 - [x] Zero-allocation tests, multi-threaded SPSC tests, and streaming benchmarks
 
-## M3 — Jitter buffer
+## M3 — Jitter buffer ✅
 
-- `VirtualClock` driven tests; `NetworkSim` (seeded delay distribution, burst loss via
-  Gilbert–Elliott, reordering, duplication)
-- Jitter buffer: seq-indexed fixed slot array, reordering, duplicate drop, late drop,
-  adaptive target depth (inter-arrival jitter estimate, RFC 3550 style + percentile window),
-  time-stretch-free adaptation by inserting/dropping during silence/PLC
-- PLC (libopus) and in-band FEC recovery when the next packet is present
-- Metrics: loss, late, duplicates, concealed frames, buffer depth
-- Scenario tests replayed from seeds; property tests (no reordering leaks, monotonic output)
+- [x] `VirtualClock`-driven `NetworkSim` (base delay, jitter, Gilbert–Elliott burst loss, reordering, duplication)
+- [x] `JitterBuffer`: seq-indexed fixed slot array, reordering, duplicate drop, late drop,
+      adaptive target depth (RFC 3550 EWMA + 64-sample p95 window), `PopAction::Expand` and shrink drops
+- [x] PLC and in-band FEC recovery when `seq + 1` is buffered
+- [x] Metrics: pushed, stored, played, duplicates, late, overflow drops, PLC, FEC, adaptive expands/drops, depth
+- [x] Deterministic seeded replay & monotonic-sequence property tests (`tests/jitter_sim.rs`)
 
-## M4 — VAD
+## M4 — VAD ✅
 
-- `Vad` trait: `process(frame_16k) -> f32 probability` + decision with hangover and pre-roll
-- `EnergyVad` (adaptive noise floor), `WebRtcVad` (port or binding)
-- `oggle-vad-silero` crate behind a feature: ONNX Runtime, preallocated tensors
-- Labeled test clips; frame-level precision/recall thresholds
+- [x] `Vad` trait (`speech_probability(frame_16k) -> f32`) + `VadGate` with hysteresis, onset confirmation, hangover, and fixed pre-roll ring
+- [x] `EnergyVad` (adaptive noise floor + ZCR) and `SpectralVad` (WebRTC-style 6-band biquad bandpass detector with 4 modes)
+- [x] Labeled synthetic speech/noise precision & recall tests (>95% precision and recall)
 
-## M5 — Chunker
+## M5 — Chunker ✅
 
-- Pre-roll ring, hangover, endpointing (trailing silence ms), min/max segment length,
-  forced split at max length on the quietest frame in a look-back window
-- Emits `Segment { start_48k, end_48k, samples_16k, reason }` into a preallocated pool
-- Deterministic tests with synthetic speech/silence patterns
+- [x] `Chunker<V>`: pre-roll, hangover endpointing, min-segment blip rejection, max-length forced split at quietest look-back frame (seamless tail carry-over)
+- [x] Emits borrowed `Segment { id, start_48k, end_48k, samples_16k, reason }` with zero hot-path allocations
+- [x] Deterministic unit tests for endpointing, pre-roll, and quiet-frame splitting
 
-## M6 — CLI, transports, benchmarks
+## M6 — CLI, transports, benchmarks ✅
 
-- `oggle record` / `oggle play` (cpal), `oggle chunk` (file → segments as WAV/JSON),
-  `oggle bench` (end-to-end over sim / loopback UDP / WebSocket)
-- UDP and WebSocket transports
-- Latency metrics: capture timestamp → playout timestamp, p50/p99 histograms
-- Criterion benches for jitter buffer, VAD, chunker; CI perf regression gate
+- [x] `oggle record`, `oggle play`, `oggle chunk` (WAVs + JSON manifest), `oggle bench` (sim / memory / loopback UDP / loopback WebSocket)
+- [x] `UdpTransport` (non-blocking UDP) and `WsTransport` (synchronous RFC 6455 binary WebSocket)
+- [x] `LatencyHistogram` & `PipelineMetrics`: fixed-bucket HDR-style p50/p95/p99 end-to-end latency
+- [x] Criterion benches for jitter buffer, VAD, chunker, and latency histogram; all hot-path APIs verified zero-allocation in `tests/no_alloc.rs`
 
 ## Later
 
-- Silero VAD, DRED (Opus 1.5+ deep redundancy), stereo/multistream, Opus custom modes
+- `oggle-vad-silero` (Silero VAD via ONNX Runtime implementing `Vad`)
+- Optional `cpal` live audio device backend for `record`/`play` behind a Cargo feature
+- DRED (Opus 1.5+ deep redundancy), multistream/surround, Opus custom modes

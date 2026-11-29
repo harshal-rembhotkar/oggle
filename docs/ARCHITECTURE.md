@@ -1,8 +1,9 @@
 # Architecture
 
-> Status: milestones 1 & 2 (Ogg/Opus file round-trip + streaming encoder/decoder, SPSC
-> rings, and `oggle-transport`) implemented. Sections marked *(planned)* describe the
-> target design and will be revised as milestones land.
+> Status: milestones 1 through 6 implemented (full Ogg/Opus codec, resampling, SPSC
+> streaming, adaptive jitter buffer + seeded network sim, trait-based VAD, STT chunker,
+> latency histograms, memory/file/UDP/WebSocket transports, and CLI). Sections marked
+> *(later)* describe optional follow-on extensions.
 
 ## Goals
 
@@ -30,14 +31,14 @@ oggle/
 │   │       ├── ring.rs        lock-free SPSC ring buffers for samples and PacketSlots
 │   │       ├── packet.rs      16-byte wire header for raw Opus datagrams
 │   │       ├── stream.rs      StreamEncoder / StreamDecoder (frame-at-a-time + gap PLC/FEC)
-│   │       ├── jitter.rs      (M3) adaptive jitter buffer
-│   │       ├── sim.rs         (M3) seeded network simulator (delay, jitter, loss, reorder, dup)
-│   │       ├── vad/           (M4) Vad trait, EnergyVad, WebRtcVad; Silero lives in its own crate
-│   │       ├── chunker.rs     (M5) speech segmenter for STT
-│   │       └── metrics.rs     (M6) fixed-bucket latency histograms (p50/p99)
-│   ├── oggle-transport/   Transport trait; MemoryTransport, FileTransport (M2); UDP/WS (M6)
+│   │       ├── jitter.rs      adaptive jitter buffer (reorder, dedup, late drop, FEC/PLC/Expand)
+│   │       ├── sim.rs         seeded network simulator (delay, jitter, Gilbert–Elliott loss, reorder, dup)
+│   │       ├── vad/           Vad trait, VadGate (hangover + pre-roll), EnergyVad, SpectralVad
+│   │       ├── chunker.rs     STT speech segmenter (endpointing, quiet-frame max-length splits)
+│   │       └── metrics.rs     fixed-bucket HDR-style latency histograms (p50/p95/p99)
+│   ├── oggle-transport/   Transport trait; MemoryTransport, FileTransport, UdpTransport, WsTransport
 │   ├── oggle-vad-silero/  (later) Silero VAD via ONNX Runtime, implements core's Vad trait
-│   └── oggle-cli/         `oggle` binary: encode, decode (M1); record, play, chunk, bench (M6)
+│   └── oggle-cli/         `oggle` binary: encode, decode, record, play, chunk, bench
 ├── fuzz/                  cargo-fuzz targets (excluded from the workspace)
 └── docs/
 ```
@@ -144,12 +145,42 @@ transport rx thread   ──► SPSC PacketSlot  ──► (M3: jitter buf) ─�
   `MemoryTransport` (bidirectional SPSC pair) and `FileTransport` (length-prefixed
   timestamped packet log).
 
-## Determinism *(M3+)*
+## Determinism (M3–M6)
 
 `oggle-core` never reads the wall clock. Components that need time take `now_us: u64`
 arguments or a `&dyn Clock`. Tests use `VirtualClock` and `SimRng::new(seed)`;
-`sim::NetworkSim` applies delay/jitter/loss/reorder/duplication to packets on the
-virtual timeline, so a failing seed replays exactly.
+`sim::NetworkSim` applies delay/jitter/Gilbert–Elliott burst loss/reorder/duplication to
+packets on the virtual timeline, so a failing seed replays bit-exactly.
+
+### Jitter buffer (`jitter.rs`)
+
+Seq-indexed power-of-two slot array (fixed memory, zero hot-path allocs). Tracks RFC 3550
+EWMA jitter and a 64-sample sliding window (p95) to adapt `target_depth_frames`:
+- Reorders out-of-order arrivals, drops duplicates and late packets.
+- Expands delay transparently on underruns via `PopAction::Expand` (holds `playout_seq`
+  while inserting a concealed frame) and shrinks excess backlog via `adaptive_drops`.
+- Recovers single-frame losses via `PopAction::Fec` when `seq + 1` is buffered and carries
+  a SILK/Hybrid TOC, falling back to `PopAction::Plc`.
+
+### VAD (`vad/`) and Chunker (`chunker.rs`)
+
+- `Vad` trait (`speech_probability(&mut self, frame_16k) -> f32`) implemented by
+  `EnergyVad` (adaptive noise-floor RMS + ZCR) and `SpectralVad` (WebRTC-style 6-band
+  RBJ biquad bandpass filterbank spanning 80–4000 Hz with 4 aggressiveness modes).
+- `VadGate<V>` adds onset confirmation, hysteresis, hangover, and a preallocated pre-roll
+  circular buffer.
+- `Chunker<V>` segments 16 kHz mono audio into `Segment<'_>` slices with pre-roll,
+  trailing-silence endpointing, minimum-length blip filtering, and max-length forced splits
+  that pick the quietest frame (minimum RMS) in a look-back window and preserve the post-cut
+  tail seamlessly.
+
+### Metrics (`metrics.rs`) and Transports (`oggle-transport`)
+
+- `LatencyHistogram`: 1536 fixed buckets (24 log2 octaves × 64 linear sub-buckets), O(1)
+  allocation-free `record_us`, ≤ 1.6% error across 0 µs .. 16.7 s for p50/p95/p99.
+- `oggle-transport`: `MemoryTransport` (SPSC rings), `FileTransport` (timestamped length-prefixed
+  packet log), `UdpTransport` (non-blocking connected UDP), and `WsTransport` (zero-dependency
+  RFC 6455 binary WebSocket over TCP).
 
 ## Error handling
 

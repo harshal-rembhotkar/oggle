@@ -111,6 +111,8 @@ pub struct Demuxer {
     expected_seq: Option<u32>,
     pending_gap: bool,
     in_skip_run: bool,
+    eos_seen: bool,
+    eos_granule: Option<u64>,
     packet_no: u64,
     stats: DemuxStats,
 }
@@ -133,6 +135,8 @@ impl Demuxer {
             expected_seq: None,
             pending_gap: false,
             in_skip_run: false,
+            eos_seen: false,
+            eos_granule: None,
             packet_no: 0,
             stats: DemuxStats::default(),
         }
@@ -175,6 +179,17 @@ impl Demuxer {
         self.serial
     }
 
+    /// Returns `true` if the current (or most recent) logical stream has reached an EOS
+    /// page (including an empty EOS page carrying zero packets).
+    pub fn eos_seen(&self) -> bool {
+        self.eos_seen
+    }
+
+    /// Granule position of the most recent EOS page, if any and not [`GRANULE_NONE`].
+    pub fn eos_granule(&self) -> Option<u64> {
+        self.eos_granule
+    }
+
     /// Clears all buffered data and stream state (e.g. after a seek), keeping buffers.
     pub fn reset(&mut self) {
         self.start = 0;
@@ -188,6 +203,9 @@ impl Demuxer {
         self.expected_seq = None;
         self.pending_gap = false;
         self.in_skip_run = false;
+        self.eos_seen = false;
+        self.eos_granule = None;
+        self.packet_no = 0;
     }
 
     /// Returns the next complete packet, or `None` if more input is needed.
@@ -308,6 +326,13 @@ impl Demuxer {
     }
 
     fn release_page(&mut self, cur: &CurPage) {
+        if cur.header.flags.eos() {
+            self.eos_seen = true;
+            self.eos_granule = (cur.header.granule != GRANULE_NONE).then_some(cur.header.granule);
+            // Allow a chained stream to follow; keep explicit serial filters.
+            self.expected_seq = None;
+            self.serial = self.cfg.serial;
+        }
         self.start += cur.len;
         if self.start == self.end {
             self.start = 0;
@@ -362,13 +387,21 @@ impl Demuxer {
             }
             self.stats.pages += 1;
 
+            if header.flags.bos() {
+                self.eos_seen = false;
+                self.eos_granule = None;
+            }
+
             let mut gap = false;
             if let Some(exp) = self.expected_seq
                 && header.sequence != exp
             {
                 gap = true;
                 self.stats.sequence_gaps += 1;
-                self.stats.pages_lost += u64::from(header.sequence.wrapping_sub(exp).min(1 << 16));
+                let delta = header.sequence.wrapping_sub(exp) as i32;
+                if delta > 0 {
+                    self.stats.pages_lost += (delta as u64).min(1 << 16);
+                }
             }
             // A continued page is only valid right after a page that left a packet open.
             let broken_continuation = header.flags.continued() != self.asm_active;
@@ -384,12 +417,6 @@ impl Demuxer {
             }
             self.expected_seq = Some(header.sequence.wrapping_add(1));
             let skip_leading = header.flags.continued() && !self.asm_active;
-
-            if header.flags.eos() {
-                // Allow a chained stream to follow; keep explicit serial filters.
-                self.expected_seq = None;
-                self.serial = self.cfg.serial;
-            }
 
             self.page = Some(CurPage {
                 len,
@@ -525,5 +552,47 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(d.stats().bytes_skipped, 10 + 8 + 2);
         assert!(!got[1].2);
+    }
+
+    #[test]
+    fn empty_eos_page_sets_eos_and_serial_persists_during_eos_page() {
+        let mut bytes = page(PageFlags::BOS, 0, 0, &[1], b"a");
+        bytes.extend(page(PageFlags::EOS, 960, 1, &[1, 1], b"bc"));
+        let mut d = Demuxer::new(DemuxConfig::default());
+        d.feed(&bytes);
+        let _ = d.next_packet().unwrap();
+        let p1 = d.next_packet().unwrap();
+        assert_eq!(p1.data, b"b");
+        assert_eq!(d.serial(), Some(1), "serial stays valid mid EOS page");
+        let p2 = d.next_packet().unwrap();
+        assert_eq!(p2.data, b"c");
+        assert!(p2.eos);
+        assert!(d.eos_seen());
+        assert_eq!(d.eos_granule(), Some(960));
+
+        // Now test an empty EOS page (like Muxer::finish after streaming flush).
+        d.reset();
+        assert_eq!(d.next_packet().map(|p| p.packet_no), None);
+        let mut bytes2 = page(PageFlags::BOS, 0, 0, &[1], b"x");
+        bytes2.extend(page(PageFlags::EOS, 1920, 1, &[], &[]));
+        d.feed(&bytes2);
+        let p = d.next_packet().unwrap();
+        assert_eq!(p.packet_no, 0, "reset must clear packet_no");
+        assert!(!p.eos);
+        assert!(d.next_packet().is_none());
+        assert!(d.eos_seen());
+        assert_eq!(d.eos_granule(), Some(1920));
+    }
+
+    #[test]
+    fn duplicate_page_seq_does_not_inflate_pages_lost() {
+        let mut bytes = page(PageFlags::BOS, 0, 0, &[1], b"a");
+        bytes.extend(page(0, 960, 1, &[1], b"b"));
+        // Duplicate page sequence 1 arrives again (exp == 2, delta == -1).
+        bytes.extend(page(0, 960, 1, &[1], b"b"));
+        let mut d = Demuxer::new(DemuxConfig::default());
+        let _ = collect(&mut d, &bytes);
+        assert_eq!(d.stats().sequence_gaps, 1);
+        assert_eq!(d.stats().pages_lost, 0);
     }
 }

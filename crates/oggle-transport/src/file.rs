@@ -120,6 +120,9 @@ impl<R: Read> FilePacketReader<R> {
             });
         }
         if len > buf.len() {
+            // Skip the oversized record's payload so the stream stays synchronized for
+            // subsequent reads.
+            skip_exact(&mut self.reader, len)?;
             return Err(TransportError::PacketTooLarge {
                 len,
                 max: buf.len(),
@@ -164,6 +167,22 @@ impl<R: Read, W: Write> Transport for FileTransport<R, W> {
             None => Err(TransportError::Closed),
         }
     }
+}
+
+fn skip_exact<R: Read>(r: &mut R, mut remaining: usize) -> Result<(), TransportError> {
+    let mut sink = [0u8; 512];
+    while remaining > 0 {
+        let take = remaining.min(sink.len());
+        r.read_exact(&mut sink[..take]).map_err(|e| {
+            if e.kind() == ErrorKind::UnexpectedEof {
+                TransportError::CorruptFraming("truncated packet payload")
+            } else {
+                TransportError::Io(e)
+            }
+        })?;
+        remaining -= take;
+    }
+    Ok(())
 }
 
 /// Reads `buf.len()` bytes; returns `Ok(false)` on clean EOF at byte 0, or `CorruptFraming`
@@ -218,5 +237,22 @@ mod tests {
             rx_only.recv(&mut buf),
             Err(TransportError::Closed)
         ));
+    }
+
+    #[test]
+    fn oversized_buffer_stays_in_sync_for_next_packet() {
+        let mut w = FilePacketWriter::new(Vec::new());
+        w.write_packet(10, b"too-long-payload").unwrap();
+        w.write_packet(20, b"ok").unwrap();
+        let bytes = w.into_inner().unwrap();
+
+        let mut r = FilePacketReader::new(Cursor::new(bytes));
+        let mut small = [0u8; 4];
+        assert!(matches!(
+            r.read_packet(&mut small),
+            Err(TransportError::PacketTooLarge { len: 16, max: 4 })
+        ));
+        assert_eq!(r.read_packet(&mut small).unwrap(), Some((20, 2)));
+        assert_eq!(&small[..2], b"ok");
     }
 }

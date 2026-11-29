@@ -4,4 +4,4 @@ mod head;
 mod toc;
 
 pub use head::{OpusHead, OpusHeadError, OpusTags};
-pub use toc::{TocError, packet_samples_48k};
+pub use toc::{TocError, packet_may_have_fec, packet_samples_48k};

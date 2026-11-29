@@ -118,3 +118,45 @@ writes into caller buffers with zero allocations.
 
 **Consequences.** Works identically for `MemoryTransport` (SPSC-backed), `FileTransport`
 (length-prefixed packet log), and future non-blocking UDP/WebSocket transports.
+
+## ADR-012: Adaptive jitter buffer expansion via explicit `PopAction::Expand`
+
+**Context.** Under sudden jitter spikes, raising `target_depth_frames` alone does not shift
+playout latency unless the playout clock slows down relative to sequence numbers.
+
+**Decision.** Emit `PopAction::Expand` during an underrun whenever `current_delay_frames <
+target_frames`, inserting one concealed frame without advancing `playout_seq`, and shrink
+excess backlog via `adaptive_drops` when `buffered > target_frames + 3`.
+
+**Consequences.** Keeps real/concealed sequence numbers strictly monotonic while allowing
+playout delay to absorb 40+ ms jitter spikes and drop back down once the link stabilizes.
+
+## ADR-013: Pure-Rust 6-band biquad `SpectralVad` alongside `EnergyVad`
+
+**Context.** We want a WebRTC-style multi-band VAD in `oggle-core` without adding C FFI
+dependencies beyond libopus or allocating FFT buffers.
+
+**Decision.** Implement `SpectralVad` using 6 contiguous 2nd-order RBJ biquad bandpass
+filters spanning 80–4000 Hz (zero spectral blind spots) with per-band adaptive noise floors
+and 4 WebRTC-style aggressiveness modes (`VadMode`), behind the same `Vad` trait that
+`EnergyVad` and a future ONNX `SileroVad` crate implement.
+
+## ADR-014: Quietest-frame look-back splitting in `Chunker`
+
+**Context.** Cutting continuous speech strictly at `max_segment_ms` often slices words in
+half, hurting STT accuracy.
+
+**Decision.** Track per-frame RMS alongside the preallocated segment PCM buffer; on
+`max_segment_ms`, find the minimum-RMS frame in the trailing `split_lookback_ms` window,
+emit up to that frame, and `copy_within` the tail to the front of the buffer. Zero
+allocations and zero lost samples.
+
+## ADR-015: Zero-dependency RFC 6455 `WsTransport` and stdio/file CLI `record`/`play`
+
+**Context.** Headless Linux environments often lack ALSA headers (`libasound2-dev`), and
+pulling in an async runtime solely for a binary WebSocket transport adds heavy build weight.
+
+**Decision.** Implement synchronous RFC 6455 binary WebSockets directly over `TcpStream`
+in `oggle-transport` (fixed I/O buffers, client/server handshake) and wire `oggle record` /
+`oggle play` to raw `s16le` stdin/stdout (pipeable to `arecord`/`aplay`), WAV, and synthetic
+tones — leaving optional `cpal` device capture as a future Cargo feature.

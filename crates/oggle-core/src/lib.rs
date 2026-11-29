@@ -17,15 +17,20 @@
 //! see `tests/no_alloc.rs`.
 
 pub mod audio;
+pub mod chunker;
 pub mod clock;
 pub mod codec;
 pub mod file;
+pub mod jitter;
+pub mod metrics;
 pub mod ogg;
 pub mod opus;
 pub mod packet;
 pub mod resample;
 pub mod ring;
 pub mod rng;
+pub mod sim;
 pub mod stream;
+pub mod vad;
 
 pub use audio::{Channels, FrameDuration, SampleRate};

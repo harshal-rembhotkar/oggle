@@ -171,3 +171,40 @@ fn dropped_page_triggers_plc_without_error() {
     assert_eq!(r.plc_frames(), 1);
     assert_eq!(out.len(), input.len());
 }
+
+#[test]
+fn dropped_multipacket_page_still_end_trims_accurately() {
+    // 3.5 s + 73 samples with PagePolicy::FILE (~1 s/page -> 4 audio pages + 2 headers).
+    let rate = SampleRate::Hz16000;
+    let frames = 16_000 * 3 + 8_073;
+    let input = sine_i16(rate, Channels::Mono, frames, 440.0);
+    let bytes = encode_bytes(&input, WriterConfig::default());
+
+    let mut off = 0;
+    let mut pages = Vec::new();
+    while off < bytes.len() {
+        match parse_page(&bytes[off..]) {
+            PageParse::Page(_, len) => {
+                pages.push(&bytes[off..off + len]);
+                off += len;
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(pages.len() >= 6, "expected headers + >=4 audio pages");
+    // Drop the second audio page (index 3; 50 packets = 1 s). Page 4 resyncs `decoded_48k`
+    // to its granule, so the final EOS page (page 5) still applies its exact end trim.
+    let mut damaged = Vec::new();
+    for (i, p) in pages.iter().enumerate() {
+        if i != 3 {
+            damaged.extend_from_slice(p);
+        }
+    }
+
+    let mut r = OggOpusReader::new(Cursor::new(&damaged), rate).unwrap();
+    let out = r.read_all_i16().unwrap();
+    assert_eq!(r.demux_stats().sequence_gaps, 1);
+    assert_eq!(r.plc_frames(), 1);
+    let expected = frames - 16_000 + 320;
+    assert_eq!(out.len(), expected);
+}

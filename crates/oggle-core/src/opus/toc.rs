@@ -26,6 +26,13 @@ const fn frame_samples_48k(config: u8) -> u32 {
     }
 }
 
+/// Returns `true` if the packet's TOC config is SILK or Hybrid (`0..=15`), which are the
+/// only Opus modes that can carry in-band LBRR FEC (RFC 6716 §3.1).
+#[inline]
+pub fn packet_may_have_fec(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|&toc| (toc >> 3) <= 15)
+}
+
 /// Total duration of an Opus packet in 48 kHz samples, from its TOC byte(s).
 pub fn packet_samples_48k(packet: &[u8]) -> Result<u32, TocError> {
     let toc = *packet.first().ok_or(TocError::Empty)?;

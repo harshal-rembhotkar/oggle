@@ -3,9 +3,13 @@
 //! - [`Transport`]: non-allocating `send` / `recv` trait.
 //! - [`memory::MemoryTransport`]: bidirectional lock-free in-memory pair for tests and pipelines.
 //! - [`file`]: length-prefixed packet log writer/reader for deterministic capture & replay.
+//! - [`udp::UdpTransport`]: non-blocking UDP datagram transport.
+//! - [`ws::WsTransport`]: synchronous RFC 6455 binary WebSocket transport over TCP.
 
 pub mod file;
 pub mod memory;
+pub mod udp;
+pub mod ws;
 
 /// Transport errors.
 #[derive(Debug, thiserror::Error)]

@@ -5,6 +5,7 @@
 
 use crate::audio::{Channels, FrameDuration, MAX_OPUS_PACKET, SampleRate};
 use crate::codec::{CodecError, Decoder, Encoder, EncoderConfig};
+use crate::opus::{packet_may_have_fec, packet_samples_48k};
 use crate::packet::PacketHeader;
 use crate::ring::{PacketFlags, PacketSlot, Producer};
 
@@ -100,8 +101,8 @@ impl StreamEncoder {
         F: FnMut(EncodedPacket<'_>),
     {
         if pcm.len() % self.channels != 0 {
-            return Err(CodecError::BadFrameSize {
-                expected: self.channels,
+            return Err(CodecError::UnalignedPcm {
+                channels: self.channels,
                 got: pcm.len(),
             });
         }
@@ -296,6 +297,14 @@ impl StreamDecoder {
     where
         F: FnMut(&[i16]),
     {
+        // Validate the packet TOC before emitting any gap concealment so empty/truncated
+        // packets don't spuriously advance sequence state.
+        if packet_samples_48k(payload).is_err() {
+            return Err(CodecError::Opus {
+                code: opusic_sys::OPUS_INVALID_PACKET,
+            });
+        }
+
         let ch = self.cfg.channels.count();
         let mut total = 0usize;
 
@@ -307,11 +316,10 @@ impl StreamDecoder {
             }
             if delta > 0 {
                 let missing = (delta as u32).min(self.cfg.max_plc_burst);
-                let plc_count = if self.cfg.use_inband_fec && missing > 0 {
-                    missing - 1
-                } else {
-                    missing
-                };
+                let try_fec =
+                    self.cfg.use_inband_fec && missing > 0 && packet_may_have_fec(payload);
+                let plc_count = if try_fec { missing - 1 } else { missing };
+                let mut cur_seq = seq.wrapping_sub(missing);
                 for _ in 0..plc_count {
                     let n = self
                         .decoder
@@ -320,8 +328,10 @@ impl StreamDecoder {
                     on_pcm(&self.pcm_buf[..samples]);
                     total += samples;
                     self.stats.plc_frames += 1;
+                    cur_seq = cur_seq.wrapping_add(1);
+                    self.expected_seq = Some(cur_seq);
                 }
-                if self.cfg.use_inband_fec && missing > 0 {
+                if try_fec {
                     let n = self
                         .decoder
                         .decode_fec(payload, &mut self.pcm_buf[..self.plc_len])?;
@@ -329,6 +339,8 @@ impl StreamDecoder {
                     on_pcm(&self.pcm_buf[..samples]);
                     total += samples;
                     self.stats.fec_frames += 1;
+                    cur_seq = cur_seq.wrapping_add(1);
+                    self.expected_seq = Some(cur_seq);
                 }
             }
         }
@@ -460,5 +472,44 @@ mod tests {
             assert_eq!(res.unwrap(), 320);
         }
         assert_eq!(pcm_rx.len(), 320 * 5);
+    }
+
+    #[test]
+    fn corrupt_packet_after_gap_does_not_corrupt_sequence_and_celt_skips_fec() {
+        let mut enc = StreamEncoder::new(EncoderConfig {
+            channels: Channels::Stereo,
+            ..EncoderConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            enc.push_pcm(&[0i16; 3], |_| {}),
+            Err(CodecError::UnalignedPcm {
+                channels: 2,
+                got: 3
+            })
+        ));
+
+        let mut mono_enc = StreamEncoder::new(EncoderConfig {
+            application: crate::codec::Application::LowDelay, // CELT-only
+            ..EncoderConfig::default()
+        })
+        .unwrap();
+        let mut dec = StreamDecoder::new(StreamDecoderConfig::default()).unwrap();
+        let input = sine(SampleRate::Hz16000, 320 * 4);
+        let mut pkts = Vec::new();
+        mono_enc
+            .push_pcm(&input, |p| pkts.push((p.header.seq, p.data.to_vec())))
+            .unwrap();
+
+        dec.decode_with_gap(pkts[0].0, &pkts[0].1, |_| {}).unwrap();
+        // Empty/corrupt packet at seq 2 must fail before emitting PLC or advancing seq.
+        assert!(dec.decode_with_gap(2, &[], |_| {}).is_err());
+        assert_eq!(dec.expected_seq(), Some(1));
+        assert_eq!(dec.stats().plc_frames, 0);
+
+        // Now deliver CELT-only packet 2 (skipping 1): must count as PLC, not FEC.
+        dec.decode_with_gap(pkts[2].0, &pkts[2].1, |_| {}).unwrap();
+        assert_eq!(dec.stats().fec_frames, 0);
+        assert_eq!(dec.stats().plc_frames, 1);
     }
 }

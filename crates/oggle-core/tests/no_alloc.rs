@@ -7,13 +7,17 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use oggle_core::audio::{Channels, FrameDuration, MAX_OPUS_PACKET, SampleRate};
+use oggle_core::chunker::{Chunker, ChunkerConfig};
 use oggle_core::codec::{Decoder, Encoder, EncoderConfig};
+use oggle_core::jitter::{JitterBuffer, JitterConfig};
+use oggle_core::metrics::LatencyHistogram;
 use oggle_core::ogg::{DemuxConfig, Demuxer, Muxer, PagePolicy, crc, parse_page};
 use oggle_core::opus::packet_samples_48k;
 use oggle_core::packet::{decode_wire_packet, encode_wire_packet};
 use oggle_core::resample::Resampler;
-use oggle_core::ring::{MAX_SLOT_BYTES, PacketSlot, spsc_ring};
+use oggle_core::ring::{MAX_SLOT_BYTES, PacketFlags, PacketSlot, spsc_ring};
 use oggle_core::stream::{StreamDecoder, StreamDecoderConfig, StreamEncoder};
+use oggle_core::vad::{EnergyVad, SpectralVad, Vad, VadGate, VadGateConfig, VadMode};
 
 struct CountingAlloc;
 
@@ -217,5 +221,63 @@ fn streaming_and_spsc_hot_path_zero_allocations() {
             let popped = pcm_rx.pop_slice(&mut out_pcm[..320]);
             assert_eq!(popped, 320);
         }
+    });
+}
+
+#[test]
+fn jitter_vad_chunker_metrics_zero_allocations() {
+    let mut jb = JitterBuffer::new(JitterConfig::default());
+    let mut energy = EnergyVad::default();
+    let mut spectral = SpectralVad::new(VadMode::LowBitrate);
+    let mut gate = VadGate::new(
+        SpectralVad::new(VadMode::LowBitrate),
+        VadGateConfig::default(),
+    );
+    let mut chunker = Chunker::new(
+        EnergyVad::default(),
+        ChunkerConfig {
+            max_segment_ms: 400,
+            endpoint_silence_ms: 100,
+            pre_roll_ms: 60,
+            split_lookback_ms: 100,
+            ..ChunkerConfig::default()
+        },
+    );
+    let mut hist = LatencyHistogram::new();
+
+    let payload = [0x08u8; 64];
+    let silence = [0i16; 320];
+    let mut voiced = [0i16; 320];
+    for (i, s) in voiced.iter_mut().enumerate() {
+        *s = ((i as f32 * 0.25).sin() * 7000.0) as i16;
+    }
+
+    assert_no_alloc("jitter + vad + chunker + latency histogram", || {
+        let mut segments = 0usize;
+        for i in 0..50u32 {
+            let now = u64::from(i) * 20_000;
+            let _ = jb.push(i, u64::from(i) * 960, PacketFlags::default(), &payload, now);
+            let _ = jb.pop(now);
+
+            let frame = if (5..35).contains(&i) {
+                &voiced
+            } else {
+                &silence
+            };
+            let _ = energy.speech_probability(frame);
+            let _ = spectral.speech_probability(frame);
+            let _ = gate.process(frame);
+            gate.drain_pre_roll(|_| {});
+
+            chunker.push_frame(frame, |_seg| {
+                segments += 1;
+            });
+            hist.record_us(150 + u64::from(i) * 10);
+        }
+        chunker.flush(|_| {
+            segments += 1;
+        });
+        assert!(segments >= 1);
+        assert_eq!(hist.count(), 50);
     });
 }

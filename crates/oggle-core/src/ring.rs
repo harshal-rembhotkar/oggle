@@ -116,7 +116,10 @@ unsafe impl<T: Send> Send for Shared<T> {}
 /// Creates a lock-free SPSC ring buffer with capacity rounded up to a power of two
 /// (at least 2). Every slot is pre-initialized via `T::default()`.
 pub fn spsc_ring<T: Default>(min_capacity: usize) -> (Producer<T>, Consumer<T>) {
-    let cap = min_capacity.max(2).next_power_of_two();
+    let cap = min_capacity
+        .max(2)
+        .checked_next_power_of_two()
+        .expect("spsc_ring capacity overflow");
     let mut vec = Vec::with_capacity(cap);
     for _ in 0..cap {
         vec.push(UnsafeCell::new(T::default()));
@@ -285,25 +288,38 @@ impl<T> Consumer<T> {
         Arc::strong_count(&self.shared) == 1
     }
 
-    /// Borrows the next ready slot in-place via `f`, then advances `read`.
-    /// Returns `None` if empty.
+    /// Borrows the next ready slot in-place via `f`, advancing `read` only if `f` returns
+    /// `Ok`. If `f` returns `Err(e)`, the slot remains unconsumed in the ring.
     #[inline]
-    pub fn try_pop_with<R, F: FnOnce(&T) -> R>(&mut self, f: F) -> Option<R> {
+    pub fn try_pop_if<R, E, F: FnOnce(&T) -> Result<R, E>>(
+        &mut self,
+        f: F,
+    ) -> Result<Option<R>, E> {
         let r = self.shared.read.0.load(Ordering::Relaxed);
         let w = self.shared.write.0.load(Ordering::Acquire);
         if w == r {
-            return None;
+            return Ok(None);
         }
         let idx = r & self.shared.mask;
         // SAFETY: `w != r` with `Acquire` guarantees the producer finished writing slot
         // `idx` and will not touch it again until our `Release` store below.
         let slot = unsafe { &*self.shared.buf[idx].get() };
-        let res = f(slot);
+        let res = f(slot)?;
         self.shared
             .read
             .0
             .store(r.wrapping_add(1), Ordering::Release);
-        Some(res)
+        Ok(Some(res))
+    }
+
+    /// Borrows the next ready slot in-place via `f`, then advances `read`.
+    /// Returns `None` if empty.
+    #[inline]
+    pub fn try_pop_with<R, F: FnOnce(&T) -> R>(&mut self, f: F) -> Option<R> {
+        match self.try_pop_if(|slot| Ok::<R, ()>(f(slot))) {
+            Ok(v) => v,
+            Err(()) => unreachable!(),
+        }
     }
 
     /// Pops one value by copying/swapping. For large types prefer [`try_pop_with`](Self::try_pop_with).
@@ -415,5 +431,21 @@ mod tests {
         }
         prod.join().unwrap();
         assert!(rx.is_disconnected());
+    }
+
+    #[test]
+    fn try_pop_if_preserves_slot_on_err() {
+        let (mut tx, mut rx) = spsc_ring::<u32>(4);
+        tx.push(77).unwrap();
+        let err = rx.try_pop_if(|&v| -> Result<u32, u32> { Err(v) });
+        assert_eq!(err, Err(77));
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx.pop(), Some(77));
+    }
+
+    #[test]
+    #[should_panic(expected = "capacity overflow")]
+    fn huge_capacity_panics_instead_of_wrapping() {
+        let _ = spsc_ring::<u8>(usize::MAX);
     }
 }

@@ -217,53 +217,82 @@ impl<W: Write> OggOpusWriter<W> {
 /// trimming, and packet-loss concealment on page sequence gaps.
 #[derive(Debug)]
 pub struct OggOpusReader<R: Read> {
-    reader: R,
-    demux: Demuxer,
+    source: PacketSource<R>,
     decoder: Decoder,
     head: OpusHead,
     tags: OpusTags,
     output_rate: SampleRate,
     channels: Channels,
-    io_buf: Box<[u8]>,
-    io_pos: usize,
-    io_end: usize,
-    eof: bool,
     pcm_buf: Vec<i16>,
     pcm_pos: usize,
     pcm_end: usize,
     decoded_48k: u64,
-    pre_skip_48k: u64,
+    pre_skip_remaining_48k: u64,
     plc_frames: u64,
     stream_ended: bool,
+}
+
+#[derive(Debug)]
+struct PacketSource<R: Read> {
+    reader: R,
+    demux: Demuxer,
+    io_buf: Box<[u8]>,
+    io_pos: usize,
+    io_end: usize,
+    eof: bool,
+}
+
+impl<R: Read> PacketSource<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            demux: Demuxer::new(DemuxConfig::default()),
+            io_buf: vec![0u8; 8192].into_boxed_slice(),
+            io_pos: 0,
+            io_end: 0,
+            eof: false,
+        }
+    }
+
+    fn next_packet(&mut self) -> Result<Option<OwnedPacket>, FileError> {
+        loop {
+            if let Some(p) = self.demux.next_packet() {
+                return Ok(Some(OwnedPacket {
+                    data: p.data.to_vec(),
+                    granule: p.granule,
+                    eos: p.eos,
+                    after_gap: p.after_gap,
+                }));
+            }
+            if self.io_pos < self.io_end {
+                let n = self.demux.feed(&self.io_buf[self.io_pos..self.io_end]);
+                self.io_pos += n;
+                if n > 0 {
+                    continue;
+                }
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            let n = self.reader.read(&mut self.io_buf)?;
+            if n == 0 {
+                self.eof = true;
+                self.demux.finish_input();
+            } else {
+                self.io_pos = 0;
+                self.io_end = n;
+            }
+        }
+    }
 }
 
 impl<R: Read> OggOpusReader<R> {
     /// Opens an Ogg/Opus stream, parses `OpusHead` and `OpusTags`, and prepares decoding
     /// at `output_rate`.
     pub fn new(reader: R, output_rate: SampleRate) -> Result<Self, FileError> {
-        let mut r = Self {
-            reader,
-            demux: Demuxer::new(DemuxConfig::default()),
-            // Placeholder decoder replaced once OpusHead is parsed.
-            decoder: Decoder::new(output_rate, Channels::Mono)?,
-            head: OpusHead::new(1, 0, 48_000),
-            tags: OpusTags::default(),
-            output_rate,
-            channels: Channels::Mono,
-            io_buf: vec![0u8; 8192].into_boxed_slice(),
-            io_pos: 0,
-            io_end: 0,
-            eof: false,
-            pcm_buf: Vec::new(),
-            pcm_pos: 0,
-            pcm_end: 0,
-            decoded_48k: 0,
-            pre_skip_48k: 0,
-            plc_frames: 0,
-            stream_ended: false,
-        };
+        let mut source = PacketSource::new(reader);
 
-        let head_pkt = r.next_raw_packet()?.ok_or(FileError::MissingHeaders)?;
+        let head_pkt = source.next_packet()?.ok_or(FileError::MissingHeaders)?;
         let head = OpusHead::parse(&head_pkt.data)?;
         if head.mapping_family != 0 {
             return Err(FileError::UnsupportedMapping {
@@ -277,7 +306,7 @@ impl<R: Read> OggOpusReader<R> {
                 channels: head.channels,
             })?;
 
-        let tags_pkt = r.next_raw_packet()?.ok_or(FileError::MissingHeaders)?;
+        let tags_pkt = source.next_packet()?.ok_or(FileError::MissingHeaders)?;
         let tags = OpusTags::parse(&tags_pkt.data)?;
 
         let mut decoder = Decoder::new(output_rate, channels)?;
@@ -287,13 +316,22 @@ impl<R: Read> OggOpusReader<R> {
         // Space for one PLC frame (20 ms) + one maximum-size Opus packet (120 ms).
         let plc_len = FrameDuration::Ms20.samples(output_rate) * channels.count();
         let max_len = decoder.max_frame_len();
-        r.pcm_buf = vec![0i16; plc_len + max_len];
-        r.pre_skip_48k = u64::from(head.pre_skip);
-        r.head = head;
-        r.tags = tags;
-        r.decoder = decoder;
-        r.channels = channels;
-        Ok(r)
+        let pre_skip_remaining_48k = u64::from(head.pre_skip);
+        Ok(Self {
+            source,
+            decoder,
+            head,
+            tags,
+            output_rate,
+            channels,
+            pcm_buf: vec![0i16; plc_len + max_len],
+            pcm_pos: 0,
+            pcm_end: 0,
+            decoded_48k: 0,
+            pre_skip_remaining_48k,
+            plc_frames: 0,
+            stream_ended: false,
+        })
     }
 
     /// Parsed `OpusHead`.
@@ -318,7 +356,7 @@ impl<R: Read> OggOpusReader<R> {
 
     /// Underlying demuxer statistics.
     pub fn demux_stats(&self) -> DemuxStats {
-        self.demux.stats()
+        self.source.demux.stats()
     }
 
     /// Number of 20 ms PLC frames synthesized due to page gaps.
@@ -371,7 +409,7 @@ impl<R: Read> OggOpusReader<R> {
             if self.stream_ended {
                 return Ok(false);
             }
-            let Some(pkt) = self.next_raw_packet()? else {
+            let Some(pkt) = self.source.next_packet()? else {
                 self.stream_ended = true;
                 return Ok(false);
             };
@@ -392,19 +430,17 @@ impl<R: Read> OggOpusReader<R> {
             produced_per_ch += n;
 
             let pkt_48k = self.output_rate.to_48k(produced_per_ch as u64);
-            let span_start_48k = self.decoded_48k;
-            let span_end_48k = span_start_48k + pkt_48k;
-            self.decoded_48k = span_end_48k;
+            let span_end_48k = self.decoded_48k.saturating_add(pkt_48k);
 
-            let skip_48k = self
-                .pre_skip_48k
-                .saturating_sub(span_start_48k)
-                .min(pkt_48k);
+            // Pre-skip is tracked independently of granule offsets (RFC 7845 §4.2).
+            let skip_48k = self.pre_skip_remaining_48k.min(pkt_48k);
+            self.pre_skip_remaining_48k -= skip_48k;
             let skip_per_ch = self.output_rate.from_48k(skip_48k) as usize;
 
             let mut end_per_ch = produced_per_ch;
             if pkt.eos {
                 self.stream_ended = true;
+                self.decoded_48k = span_end_48k;
                 if let Some(g) = pkt.granule
                     && g < span_end_48k
                 {
@@ -412,43 +448,16 @@ impl<R: Read> OggOpusReader<R> {
                     let trim_per_ch = self.output_rate.from_48k(excess_48k) as usize;
                     end_per_ch = end_per_ch.saturating_sub(trim_per_ch);
                 }
+            } else {
+                // Resync to each non-EOS page's granule so end-trimming stays accurate
+                // across page-loss gaps and streams with non-zero initial granule offsets.
+                self.decoded_48k = pkt.granule.unwrap_or(span_end_48k);
             }
 
             if end_per_ch > skip_per_ch {
                 self.pcm_pos = skip_per_ch * ch;
                 self.pcm_end = end_per_ch * ch;
                 return Ok(true);
-            }
-        }
-    }
-
-    fn next_raw_packet(&mut self) -> Result<Option<OwnedPacket>, FileError> {
-        loop {
-            if let Some(p) = self.demux.next_packet() {
-                return Ok(Some(OwnedPacket {
-                    data: p.data.to_vec(),
-                    granule: p.granule,
-                    eos: p.eos,
-                    after_gap: p.after_gap,
-                }));
-            }
-            if self.io_pos < self.io_end {
-                let n = self.demux.feed(&self.io_buf[self.io_pos..self.io_end]);
-                self.io_pos += n;
-                if n > 0 {
-                    continue;
-                }
-            }
-            if self.eof {
-                return Ok(None);
-            }
-            let n = self.reader.read(&mut self.io_buf)?;
-            if n == 0 {
-                self.eof = true;
-                self.demux.finish_input();
-            } else {
-                self.io_pos = 0;
-                self.io_end = n;
             }
         }
     }

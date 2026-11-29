@@ -27,6 +27,14 @@ pub enum CodecError {
         /// Provided length.
         got: usize,
     },
+    /// Input PCM slice length is not a multiple of the channel count.
+    #[error("PCM length {got} is not a multiple of {channels} channels")]
+    UnalignedPcm {
+        /// Channel count.
+        channels: usize,
+        /// Provided length.
+        got: usize,
+    },
     /// Output buffer cannot hold the result.
     #[error("output buffer too small")]
     BufferTooSmall,

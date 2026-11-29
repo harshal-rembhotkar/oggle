@@ -340,6 +340,7 @@ dependencies = [
  "clap",
  "hound",
  "oggle-core",
+ "oggle-transport",
 ]
 
 [[package]]
@@ -350,6 +351,14 @@ dependencies = [
  "ogg",
  "opusic-sys",
  "thiserror",
+]
+
+[[package]]
+name = "oggle-examples"
+version = "0.1.0"
+dependencies = [
+ "oggle-core",
+ "oggle-transport",
 ]
 
 [[package]]
