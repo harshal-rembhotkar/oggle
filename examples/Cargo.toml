@@ -1,10 +1,11 @@
 [package]
 name = "oggle-examples"
-description = "Runnable end-to-end examples for oggle"
+description = "Runnable end-to-end examples for the oggle voice streaming pipeline"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 
 [dev-dependencies]

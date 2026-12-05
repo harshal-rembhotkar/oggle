@@ -1,11 +1,14 @@
 [package]
 name = "oggle-transport"
-description = "Pluggable packet transports for oggle (in-memory, file log; UDP/WebSocket later)"
+description = "Pluggable packet transports for oggle: lock-free in-memory SPSC, packet log files, non-blocking UDP, and zero-dependency RFC 6455 binary WebSockets"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 oggle-core.workspace = true

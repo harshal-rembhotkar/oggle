@@ -76,10 +76,10 @@ impl Default for PacketSlot {
 }
 
 impl PacketSlot {
-    /// Valid payload slice.
+    /// Valid payload slice (clamped to [`MAX_SLOT_BYTES`] even if `len` was modified manually).
     #[inline]
     pub fn payload(&self) -> &[u8] {
-        &self.data[..usize::from(self.len)]
+        &self.data[..usize::from(self.len).min(MAX_SLOT_BYTES)]
     }
 
     /// Writes `bytes` into the slot; returns `false` if `bytes.len() > MAX_SLOT_BYTES`.
@@ -224,12 +224,22 @@ impl<T> Producer<T> {
     /// Pushes one value. Returns `Err(val)` if full.
     #[inline]
     pub fn push(&mut self, val: T) -> Result<(), T> {
-        let mut opt = Some(val);
-        if self.try_push_with(|slot| *slot = opt.take().expect("called once")) {
-            Ok(())
-        } else {
-            Err(opt.expect("not taken"))
+        let w = self.shared.write.0.load(Ordering::Relaxed);
+        let r = self.shared.read.0.load(Ordering::Acquire);
+        if w.wrapping_sub(r) >= self.capacity() {
+            return Err(val);
         }
+        let idx = w & self.shared.mask;
+        // SAFETY: `w - r < cap`, so the consumer cannot access slot `idx` until we store
+        // `w + 1` with `Release`. Only this `Producer` writes to `idx`.
+        unsafe {
+            *self.shared.buf[idx].get() = val;
+        }
+        self.shared
+            .write
+            .0
+            .store(w.wrapping_add(1), Ordering::Release);
+        Ok(())
     }
 }
 
@@ -316,9 +326,9 @@ impl<T> Consumer<T> {
     /// Returns `None` if empty.
     #[inline]
     pub fn try_pop_with<R, F: FnOnce(&T) -> R>(&mut self, f: F) -> Option<R> {
-        match self.try_pop_if(|slot| Ok::<R, ()>(f(slot))) {
+        match self.try_pop_if(|slot| Ok::<R, std::convert::Infallible>(f(slot))) {
             Ok(v) => v,
-            Err(()) => unreachable!(),
+            Err(never) => match never {},
         }
     }
 
@@ -441,6 +451,15 @@ mod tests {
         assert_eq!(err, Err(77));
         assert_eq!(rx.len(), 1);
         assert_eq!(rx.pop(), Some(77));
+    }
+
+    #[test]
+    fn packet_slot_payload_clamps_invalid_len() {
+        let slot = PacketSlot {
+            len: u16::MAX,
+            ..PacketSlot::default()
+        };
+        assert_eq!(slot.payload().len(), MAX_SLOT_BYTES);
     }
 
     #[test]

@@ -38,11 +38,35 @@ pub struct EnergyVad {
 }
 
 impl EnergyVad {
-    /// Creates a new `EnergyVad`.
-    pub fn new(cfg: EnergyVadConfig) -> Self {
+    /// Creates a new `EnergyVad`, sanitizing non-finite or out-of-range parameters.
+    pub fn new(mut cfg: EnergyVadConfig) -> Self {
+        let def = EnergyVadConfig::default();
+        cfg.min_rms = if cfg.min_rms.is_finite() {
+            cfg.min_rms.max(1.0)
+        } else {
+            def.min_rms
+        };
+        if !cfg.snr_midpoint_db.is_finite() {
+            cfg.snr_midpoint_db = def.snr_midpoint_db;
+        }
+        cfg.slope = if cfg.slope.is_finite() {
+            cfg.slope.max(0.01)
+        } else {
+            def.slope
+        };
+        cfg.floor_down_alpha = if cfg.floor_down_alpha.is_finite() {
+            cfg.floor_down_alpha.clamp(0.0, 1.0)
+        } else {
+            def.floor_down_alpha
+        };
+        cfg.floor_up_alpha = if cfg.floor_up_alpha.is_finite() {
+            cfg.floor_up_alpha.clamp(0.0, 1.0)
+        } else {
+            def.floor_up_alpha
+        };
         Self {
-            cfg,
             noise_floor_rms: cfg.min_rms,
+            cfg,
         }
     }
 
@@ -121,5 +145,18 @@ mod tests {
         }
         let speech = tone(300.0, 4000.0, 320);
         assert!(vad.speech_probability(&speech) > 0.85);
+    }
+
+    #[test]
+    fn sanitizes_zero_or_nan_config() {
+        let mut vad = EnergyVad::new(EnergyVadConfig {
+            min_rms: 0.0,
+            snr_midpoint_db: f32::NAN,
+            slope: f32::NAN,
+            floor_down_alpha: -1.0,
+            floor_up_alpha: 2.0,
+        });
+        let p = vad.speech_probability(&tone(300.0, 4000.0, 320));
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p));
     }
 }

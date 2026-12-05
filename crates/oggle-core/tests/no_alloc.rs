@@ -1,4 +1,4 @@
-//! Enforces the real-time rule: zero heap allocations on the audio hot path (ADR-009).
+//! Enforces the real-time invariant: zero heap allocations on the audio hot path.
 //!
 //! Register every new per-frame / per-packet API here.
 

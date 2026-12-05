@@ -1,4 +1,4 @@
-//! Rational polyphase resampler (Kaiser-windowed sinc), ADR-008.
+//! Rational polyphase Kaiser-windowed sinc resampler (voice/STT grade, ≥ 70 dB stopband).
 //!
 //! - Any `from_hz -> to_hz` ratio reduced to `L/M` (8/16/48 kHz pairs give L, M ≤ 6;
 //!   44.1 → 48 kHz gives 160/147).
@@ -44,21 +44,22 @@ pub struct Resampler {
 }
 
 impl Resampler {
-    /// Creates a resampler. Panics only if a rate or `channels` is zero (programmer error).
-    pub fn new(from_hz: u32, to_hz: u32, channels: usize) -> Self {
-        assert!(
-            from_hz > 0 && to_hz > 0 && channels > 0,
-            "rates and channels must be > 0"
-        );
+    /// Creates a resampler, returning `None` if a rate or `channels` is zero or if the
+    /// filter dimensions would overflow.
+    pub fn try_new(from_hz: u32, to_hz: u32, channels: usize) -> Option<Self> {
+        if from_hz == 0 || to_hz == 0 || channels == 0 {
+            return None;
+        }
         let g = gcd(u64::from(from_hz), u64::from(to_hz));
         let l = u64::from(to_hz) / g;
         let m = u64::from(from_hz) / g;
         let (k, taps, discard) = if l == m {
             (1, vec![1.0f32].into_boxed_slice(), 0)
         } else {
-            design(l as usize, m as usize)
+            design(usize::try_from(l).ok()?, usize::try_from(m).ok()?)?
         };
-        Self {
+        let hist_len = 2usize.checked_mul(k)?.checked_mul(channels)?;
+        Some(Self {
             from_hz,
             to_hz,
             l,
@@ -66,7 +67,7 @@ impl Resampler {
             channels,
             k,
             taps,
-            hist: vec![0.0; 2 * k * channels].into_boxed_slice(),
+            hist: vec![0.0; hist_len].into_boxed_slice(),
             hist_pos: 0,
             next_t: 0,
             in_count: 0,
@@ -74,7 +75,17 @@ impl Resampler {
             out_count: 0,
             discard,
             emitted: 0,
-        }
+        })
+    }
+
+    /// Creates a resampler.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `from_hz == 0`, `to_hz == 0`, or `channels == 0`. Prefer
+    /// [`try_new`](Self::try_new) for untrusted parameters.
+    pub fn new(from_hz: u32, to_hz: u32, channels: usize) -> Self {
+        Self::try_new(from_hz, to_hz, channels).expect("rates and channels must be > 0")
     }
 
     /// Input rate.
@@ -99,7 +110,8 @@ impl Resampler {
 
     /// Output frames that `n_in` input frames produce in total (after `flush`).
     pub fn output_len(&self, n_in: u64) -> u64 {
-        (n_in * self.l).div_ceil(self.m)
+        let num = u128::from(n_in) * u128::from(self.l);
+        num.div_ceil(u128::from(self.m)).min(u128::from(u64::MAX)) as u64
     }
 
     /// Restores the initial state (keeps the filter).
@@ -226,15 +238,15 @@ fn bessel_i0(x: f64) -> f64 {
 }
 
 /// Builds the reversed polyphase filter bank. Returns `(taps_per_phase, taps, discard)`.
-fn design(l: usize, m: usize) -> (usize, Box<[f32]>, u64) {
+fn design(l: usize, m: usize) -> Option<(usize, Box<[f32]>, u64)> {
     let up = l.max(m);
     // Choose the filter center as an exact multiple of `m` so the group delay is an exact
     // integer number of output samples (`discard`), giving zero phase offset.
-    let discard = (ZERO_CROSSINGS * up).div_ceil(m);
-    let center = discard * m;
-    let n_proto = 2 * center + 1;
+    let discard = ZERO_CROSSINGS.checked_mul(up)?.div_ceil(m);
+    let center = discard.checked_mul(m)?;
+    let n_proto = center.checked_mul(2)?.checked_add(1)?;
     let k = n_proto.div_ceil(l);
-    let n = k * l;
+    let n = k.checked_mul(l)?;
     let fc = ROLLOFF * 0.5 / up as f64; // cycles per upsampled sample
     let center_f = center as f64;
     let i0b = bessel_i0(KAISER_BETA);
@@ -255,7 +267,7 @@ fn design(l: usize, m: usize) -> (usize, Box<[f32]>, u64) {
             2.0 * fc * sinc * w
         })
         .collect();
-    let mut taps = vec![0.0f32; l * k];
+    let mut taps = vec![0.0f32; n];
     for p in 0..l {
         // Normalize each phase to unity DC gain (removes DC ripple between phases).
         let sum: f64 = (0..k).map(|j| proto[p + j * l]).sum();
@@ -264,7 +276,7 @@ fn design(l: usize, m: usize) -> (usize, Box<[f32]>, u64) {
             taps[p * k + (k - 1 - j)] = (proto[p + j * l] * norm) as f32;
         }
     }
-    (k, taps.into_boxed_slice(), discard as u64)
+    Some((k, taps.into_boxed_slice(), discard as u64))
 }
 
 #[cfg(test)]
@@ -390,5 +402,14 @@ mod tests {
         let input = tone(440.0, 16_000, 1234, 0.3);
         let mut r = Resampler::new(16_000, 16_000, 1);
         assert_eq!(run(&mut r, &input, 50), input);
+    }
+
+    #[test]
+    fn try_new_validates_inputs_and_output_len_does_not_overflow() {
+        assert!(Resampler::try_new(0, 16_000, 1).is_none());
+        assert!(Resampler::try_new(16_000, 0, 1).is_none());
+        assert!(Resampler::try_new(16_000, 48_000, 0).is_none());
+        let r = Resampler::try_new(16_000, 48_000, 1).unwrap();
+        assert_eq!(r.output_len(u64::MAX / 2), u64::MAX);
     }
 }

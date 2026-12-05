@@ -5,7 +5,7 @@
 //! - [`SpectralVad`]: WebRTC-style 6-band speech/noise log-likelihood detector with 4 modes.
 //! - [`VadGate`]: wraps any [`Vad`] with onset confirmation, hangover, and a fixed pre-roll ring.
 //!
-//! Future ML backends (e.g. Silero via ONNX Runtime in `oggle-vad-silero`) implement [`Vad`].
+//! External ML backends (such as Silero VAD via ONNX Runtime) can implement [`Vad`] directly.
 
 mod energy;
 mod spectral;
@@ -143,6 +143,11 @@ impl<V: Vad> VadGate<V> {
         self.ring_len
     }
 
+    /// Returns `true` while the gate is latched in active speech or hangover.
+    pub fn is_speech(&self) -> bool {
+        self.active
+    }
+
     /// Resets the gate and underlying VAD without reallocating.
     pub fn reset(&mut self) {
         self.vad.reset();
@@ -155,7 +160,12 @@ impl<V: Vad> VadGate<V> {
 
     /// Evaluates one frame (`frame_16k.len() == cfg.frame_samples`). Allocation-free.
     pub fn process(&mut self, frame_16k: &[i16]) -> VadFrame {
-        let prob = self.vad.speech_probability(frame_16k).clamp(0.0, 1.0);
+        let raw = self.vad.speech_probability(frame_16k);
+        let prob = if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         let state = if !self.active {
             if prob >= self.cfg.speech_threshold {
@@ -279,5 +289,14 @@ mod tests {
         }
         assert_eq!(gate.process(&[0; 4]).state, VadState::SpeechEnd);
         assert_eq!(gate.process(&[0; 4]).state, VadState::Silence);
+    }
+
+    #[test]
+    fn gate_sanitizes_nan_probability() {
+        let mut gate = VadGate::new(FixedVad(f32::NAN), VadGateConfig::default());
+        let f = gate.process(&[0; 320]);
+        assert_eq!(f.probability, 0.0);
+        assert_eq!(f.state, VadState::Silence);
+        assert!(!gate.is_speech());
     }
 }

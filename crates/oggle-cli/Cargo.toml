@@ -1,11 +1,14 @@
 [package]
 name = "oggle-cli"
-description = "CLI for the oggle real-time voice streaming pipeline"
+description = "Command-line tool for the oggle real-time Ogg/Opus voice streaming pipeline"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "multimedia::audio"]
 
 [[bin]]
 name = "oggle"

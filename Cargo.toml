@@ -9,10 +9,13 @@ edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/harshal-rembhotkar/oggle"
+readme = "README.md"
+keywords = ["opus", "ogg", "audio", "voip", "streaming"]
+categories = ["multimedia::audio", "multimedia::encoding", "network-programming"]
 
 [workspace.dependencies]
-oggle-core = { path = "crates/oggle-core" }
-oggle-transport = { path = "crates/oggle-transport" }
+oggle-core = { path = "crates/oggle-core", version = "0.1.0" }
+oggle-transport = { path = "crates/oggle-transport", version = "0.1.0" }
 opusic-sys = "0.7"
 thiserror = "2"
 anyhow = "1"
@@ -24,10 +27,12 @@ ogg = "0.9"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
+missing_docs = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+unimplemented = "warn"
 
 [profile.bench]
 debug = true

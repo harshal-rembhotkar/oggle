@@ -1,4 +1,4 @@
-//! Golden Ogg / Ogg-Opus tests (ADR-004).
+//! Golden Ogg container and Ogg/Opus decode tests.
 //!
 //! - `container_synthetic.ogg` is compared byte-for-byte (pure Ogg, portable).
 //! - `tone_16k_mono.opus` and `tone_48k_stereo.opus` are real Ogg/Opus files verified by

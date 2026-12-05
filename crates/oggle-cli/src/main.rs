@@ -313,6 +313,9 @@ fn cmd_record(
     let mut total_per_ch = 0u64;
 
     if let Some(freq) = tone_hz {
+        if !freq.is_finite() || freq <= 0.0 {
+            bail!("--tone-hz must be a finite positive frequency");
+        }
         let target = max_samples_per_ch.unwrap_or(u64::from(rate.hz()));
         let mut buf = vec![0i16; frame_samples * channels.count()];
         while total_per_ch < target {
@@ -331,8 +334,10 @@ fn cmd_record(
         }
     } else {
         let mut stdin = io::stdin().lock();
-        let frame_bytes = frame_samples * channels.count() * 2;
+        let sample_frame_bytes = channels.count() * 2;
+        let frame_bytes = frame_samples * sample_frame_bytes;
         let mut raw = vec![0u8; frame_bytes];
+        let mut pending = 0usize;
         let mut pcm = vec![0i16; frame_samples * channels.count()];
         loop {
             if let Some(limit) = max_samples_per_ch
@@ -340,17 +345,28 @@ fn cmd_record(
             {
                 break;
             }
-            let n_bytes = stdin.read(&mut raw)?;
+            let n_bytes = stdin.read(&mut raw[pending..])?;
             if n_bytes == 0 {
                 break;
             }
-            let usable = (n_bytes / (channels.count() * 2)) * (channels.count() * 2);
-            let samples = usable / 2;
-            for i in 0..samples {
-                pcm[i] = i16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+            let total_bytes = pending + n_bytes;
+            let usable = (total_bytes / sample_frame_bytes) * sample_frame_bytes;
+            let mut frames_avail = usable / sample_frame_bytes;
+            if let Some(limit) = max_samples_per_ch {
+                frames_avail = frames_avail.min((limit - total_per_ch) as usize);
             }
-            writer.write_i16(&pcm[..samples])?;
-            total_per_ch += (samples / channels.count()) as u64;
+            let samples = frames_avail * channels.count();
+            for (i, sample) in pcm[..samples].iter_mut().enumerate() {
+                *sample = i16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+            }
+            if samples > 0 {
+                writer.write_i16(&pcm[..samples])?;
+                total_per_ch += frames_avail as u64;
+            }
+            pending = total_bytes - usable;
+            if pending > 0 {
+                raw.copy_within(usable..total_bytes, 0);
+            }
         }
     }
 
@@ -487,7 +503,7 @@ fn run_chunker<V: Vad>(
                 err = Some(e);
                 return;
             }
-            format!(", \"file\": \"{}\"", p.display())
+            format!(", \"file\": \"{}\"", escape_json_str(&p.to_string_lossy()))
         } else {
             String::new()
         };
@@ -555,7 +571,9 @@ fn cmd_bench(
                 Ok(WsTransport::accept(tcp)?)
             });
             let client = WsTransport::connect(addr, "/bench")?;
-            let server = srv_handle.join().expect("ws server thread panicked")?;
+            let server = srv_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("ws server thread panicked"))??;
             bench_live_transport("ws", frames, client, server, &mut metrics)?;
         }
     }
@@ -763,6 +781,9 @@ fn read_wav_i16(path: &Path) -> Result<(Vec<i16>, u32, Channels)> {
     let mut wav = hound::WavReader::open(path)
         .with_context(|| format!("failed to open WAV {}", path.display()))?;
     let spec = wav.spec();
+    if spec.sample_rate == 0 {
+        bail!("invalid WAV sample rate 0 Hz");
+    }
     let channels = Channels::from_count(spec.channels as usize)
         .with_context(|| format!("unsupported channel count {}", spec.channels))?;
     let samples = match (spec.sample_format, spec.bits_per_sample) {
@@ -823,4 +844,37 @@ fn resample_i16(input: &[i16], from_hz: u32, to_hz: u32, channels: usize) -> Vec
     let mut out_i16 = vec![0i16; out_f.len()];
     f32_to_i16(&out_f, &mut out_i16);
     out_i16
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_string_escaping_handles_backslashes_quotes_and_controls() {
+        assert_eq!(
+            escape_json_str(r#"C:\dir\"seg_0000".wav"#),
+            r#"C:\\dir\\\"seg_0000\".wav"#
+        );
+        assert_eq!(escape_json_str("a\nb\t\x01"), "a\\nb\\t\\u0001");
+    }
 }

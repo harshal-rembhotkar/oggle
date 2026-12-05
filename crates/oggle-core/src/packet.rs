@@ -66,7 +66,12 @@ pub fn encode_wire_packet(
     payload: &[u8],
     out: &mut [u8],
 ) -> Result<usize, PacketError> {
-    let need = WIRE_HEADER_LEN + payload.len();
+    let Some(need) = WIRE_HEADER_LEN.checked_add(payload.len()) else {
+        return Err(PacketError::BufferTooSmall {
+            need: usize::MAX,
+            have: out.len(),
+        });
+    };
     if out.len() < need {
         return Err(PacketError::BufferTooSmall {
             need,

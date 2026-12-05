@@ -1,7 +1,7 @@
 //! Ogg container (RFC 3533): page parsing, demuxing and muxing.
 //!
-//! All types here are allocation-free after construction and never panic on malformed
-//! input. See `docs/ARCHITECTURE.md` and ADR-002/ADR-005.
+//! All types here use preallocated fixed buffers (zero heap allocations after construction),
+//! push-based back-pressure, and never panic on malformed input.
 
 pub mod crc;
 mod demux;

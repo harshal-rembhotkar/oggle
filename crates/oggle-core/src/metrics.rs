@@ -105,9 +105,9 @@ impl LatencyHistogram {
         }
     }
 
-    /// Returns the value at percentile `pct` in `[0.0, 100.0]` (0 if empty).
+    /// Returns the value at percentile `pct` in `[0.0, 100.0]` (`0` if empty or `pct` is `NaN`).
     pub fn percentile_us(&self, pct: f64) -> u64 {
-        if self.count == 0 {
+        if self.count == 0 || pct.is_nan() {
             return 0;
         }
         let clamped = pct.clamp(0.0, 100.0);
@@ -209,5 +209,6 @@ mod tests {
         assert_eq!(h.min_us(), 0);
         assert_eq!(h.max_us(), u64::MAX / 4);
         assert!(h.percentile_us(99.0) > 0);
+        assert_eq!(h.percentile_us(f64::NAN), 0);
     }
 }

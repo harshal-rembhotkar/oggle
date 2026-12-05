@@ -6,6 +6,8 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use oggle_core::ring::MAX_SLOT_BYTES;
 use oggle_core::rng::SimRng;
@@ -13,10 +15,24 @@ use oggle_core::rng::SimRng;
 use crate::{Transport, TransportError};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const OP_CONT: u8 = 0x0;
 const OP_BINARY: u8 = 0x2;
 const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
+const MAX_CONTROL_PAYLOAD: usize = 125;
+
+static CONN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_ws_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x5753_0001);
+    let seq = CONN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    nanos ^ seq.rotate_left(17) ^ pid.rotate_left(33)
+}
 
 /// Binary WebSocket transport over TCP.
 #[derive(Debug)]
@@ -34,10 +50,22 @@ pub struct WsTransport {
 impl WsTransport {
     /// Connects to a WebSocket server at `addr` with HTTP request target `path` (e.g. `"/ws"`).
     pub fn connect<A: ToSocketAddrs>(addr: A, path: &str) -> Result<Self, TransportError> {
+        if !path.starts_with('/')
+            || path
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+        {
+            return Err(TransportError::CorruptFraming(
+                "invalid WebSocket request path",
+            ));
+        }
         let mut stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true)?;
-        let key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let expected_accept = ws_accept_key(key);
+        let mut nonce_rng = SimRng::new(next_ws_seed());
+        let mut nonce = [0u8; 16];
+        nonce_rng.fill_bytes(&mut nonce);
+        let key = base64_encode(&nonce);
+        let expected_accept = ws_accept_key(&key);
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
@@ -67,6 +95,11 @@ impl WsTransport {
     pub fn accept(mut stream: TcpStream) -> Result<Self, TransportError> {
         stream.set_nodelay(true)?;
         let (hdr, leftover) = read_http_headers(&mut stream)?;
+        if !hdr.starts_with("GET ") {
+            return Err(TransportError::CorruptFraming(
+                "WebSocket handshake must use GET",
+            ));
+        }
         let key = find_header(&hdr, "sec-websocket-key")
             .ok_or(TransportError::CorruptFraming("missing Sec-WebSocket-Key"))?;
         let accept = ws_accept_key(key);
@@ -88,7 +121,7 @@ impl WsTransport {
         Self {
             stream,
             is_client,
-            rng: SimRng::new(0x5753_0001),
+            rng: SimRng::new(next_ws_seed()),
             tx_buf: vec![0u8; MAX_SLOT_BYTES + 16].into_boxed_slice(),
             rx_buf,
             rx_pos: 0,
@@ -191,7 +224,13 @@ impl Transport for WsTransport {
             let avail = self.rx_end - self.rx_pos;
             if avail >= 2 {
                 let s = &self.rx_buf[self.rx_pos..self.rx_end];
+                let fin = (s[0] & 0x80) != 0;
                 let opcode = s[0] & 0x0F;
+                if !fin || opcode == OP_CONT {
+                    return Err(TransportError::CorruptFraming(
+                        "fragmented WebSocket frames are not supported",
+                    ));
+                }
                 let masked = (s[1] & 0x80) != 0;
                 let len_code = s[1] & 0x7F;
                 let (hdr_len, payload_len) = match len_code {
@@ -212,10 +251,21 @@ impl Transport for WsTransport {
                             }
                             continue;
                         }
-                        let len =
-                            u64::from_be_bytes([s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]])
-                                as usize;
-                        (10, len)
+                        let len_u64 =
+                            u64::from_be_bytes([s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]]);
+                        // RFC 6455 §5.2: most significant bit of 64-bit length MUST be 0.
+                        if (len_u64 >> 63) != 0 {
+                            return Err(TransportError::CorruptFraming(
+                                "invalid 64-bit WebSocket payload length",
+                            ));
+                        }
+                        if len_u64 > MAX_SLOT_BYTES as u64 {
+                            return Err(TransportError::PacketTooLarge {
+                                len: usize::try_from(len_u64).unwrap_or(usize::MAX),
+                                max: MAX_SLOT_BYTES,
+                            });
+                        }
+                        (10, len_u64 as usize)
                     }
                 };
                 if payload_len > MAX_SLOT_BYTES {
@@ -223,6 +273,11 @@ impl Transport for WsTransport {
                         len: payload_len,
                         max: MAX_SLOT_BYTES,
                     });
+                }
+                if (opcode & 0x08) != 0 && payload_len > MAX_CONTROL_PAYLOAD {
+                    return Err(TransportError::CorruptFraming(
+                        "WebSocket control frame payload exceeds 125 bytes",
+                    ));
                 }
                 let mask_len = if masked { 4 } else { 0 };
                 let total = hdr_len + mask_len + payload_len;
@@ -299,10 +354,12 @@ fn read_http_headers(stream: &mut TcpStream) -> Result<(String, Vec<u8>), Transp
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 256];
     loop {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Err(TransportError::Closed);
-        }
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => return Err(TransportError::Closed),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TransportError::Io(e)),
+        };
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let hdr_end = pos + 4;
@@ -472,5 +529,71 @@ mod tests {
         let srv_got = server.join().unwrap();
         assert_eq!(srv_got, vec![msg1.clone(), msg2.clone()]);
         assert_eq!(echoed, vec![msg1, msg2]);
+    }
+
+    #[test]
+    fn rejects_invalid_request_paths() {
+        for bad in ["", "no-leading-slash", "/ws\r\nX-Injected: 1", "/a b"] {
+            assert!(
+                matches!(
+                    WsTransport::connect("127.0.0.1:1", bad),
+                    Err(TransportError::CorruptFraming(_))
+                ),
+                "path {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_fragmented_oversized_64bit_and_oversized_control_frames() {
+        let send_raw_and_recv = |frame: &[u8]| -> Result<Option<usize>, TransportError> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let raw = frame.to_vec();
+            let srv = std::thread::spawn(move || {
+                let (mut tcp, _) = listener.accept().unwrap();
+                let (hdr, _) = read_http_headers(&mut tcp).unwrap();
+                let key = find_header(&hdr, "sec-websocket-key").unwrap();
+                let accept = ws_accept_key(key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                tcp.write_all(resp.as_bytes()).unwrap();
+                tcp.write_all(&raw).unwrap();
+                tcp.flush().unwrap();
+            });
+            let mut client = WsTransport::connect(addr, "/test").unwrap();
+            let mut buf = [0u8; 64];
+            let res = loop {
+                match client.recv(&mut buf) {
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    other => break other,
+                }
+            };
+            srv.join().unwrap();
+            res
+        };
+
+        // FIN=0 fragmented binary frame
+        assert!(matches!(
+            send_raw_and_recv(&[0x02, 0x02, b'a', b'b']),
+            Err(TransportError::CorruptFraming(_))
+        ));
+
+        // 64-bit length with upper bits set (0x0000_0001_0000_0000 -> exceeds MAX_SLOT_BYTES)
+        let mut big64 = vec![0x82, 127];
+        big64.extend_from_slice(&0x0000_0001_0000_0000u64.to_be_bytes());
+        assert!(matches!(
+            send_raw_and_recv(&big64),
+            Err(TransportError::PacketTooLarge { .. })
+        ));
+
+        // Control frame (Ping) with extended 16-bit length 126 (> 125 violates RFC 6455 §5.5)
+        let mut bad_ping = vec![0x89, 126, 0x00, 126];
+        bad_ping.extend_from_slice(&[0u8; 126]);
+        assert!(matches!(
+            send_raw_and_recv(&bad_ping),
+            Err(TransportError::CorruptFraming(_))
+        ));
     }
 }

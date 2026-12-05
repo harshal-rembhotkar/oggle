@@ -1,5 +1,5 @@
-//! Milestone 2 integration tests: live Ogg streaming (1 packet/page) and
-//! multi-threaded SPSC streaming pipeline.
+//! Integration tests for live Ogg streaming (1 packet/page) and the multi-threaded SPSC
+//! encode/decode pipeline.
 
 use oggle_core::audio::{Channels, SampleRate};
 use oggle_core::codec::{Application, EncoderConfig};

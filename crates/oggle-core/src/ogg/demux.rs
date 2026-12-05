@@ -1,4 +1,8 @@
-//! Push-based Ogg demuxer (ADR-005).
+//! Push-based Ogg demuxer with explicit back-pressure and fixed memory footprint.
+//!
+//! Callers loop [`Demuxer::feed`] followed by draining [`Demuxer::next_packet`], which works
+//! identically for files, byte streams, WebSocket frames, and fuzz inputs without growing
+//! memory with input size.
 
 use super::page::{
     GRANULE_NONE, HEADER_LEN, MAX_PAGE_LEN, MAX_SEGMENTS, PageHeader, PageParse, parse_page,

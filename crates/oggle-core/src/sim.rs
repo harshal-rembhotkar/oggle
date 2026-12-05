@@ -177,9 +177,10 @@ impl NetworkSim {
             self.stats.dropped += 1;
             return;
         }
-        let mut delay = self.profile.base_delay_us + self.rng.range(0, self.profile.jitter_us + 1);
+        let jitter = self.rng.range(0, self.profile.jitter_us.saturating_add(1));
+        let mut delay = self.profile.base_delay_us.saturating_add(jitter);
         if self.profile.reorder_prob > 0.0 && self.rng.chance(self.profile.reorder_prob) {
-            delay += self.profile.reorder_extra_delay_us;
+            delay = delay.saturating_add(self.profile.reorder_extra_delay_us);
             self.stats.reordered += 1;
         }
         let deliver_at_us = now_us.saturating_add(delay);
@@ -212,9 +213,10 @@ impl NetworkSim {
             if top.pkt.deliver_at_us > now_us {
                 break;
             }
-            let item = self.queue.pop().expect("peeked");
-            self.stats.delivered += 1;
-            on_packet(item.pkt);
+            if let Some(item) = self.queue.pop() {
+                self.stats.delivered += 1;
+                on_packet(item.pkt);
+            }
         }
     }
 
@@ -263,5 +265,19 @@ mod tests {
         assert_eq!(sa, sb);
         assert!(sa.dropped > 0);
         assert!(sa.reordered > 0);
+    }
+
+    #[test]
+    fn saturates_extreme_jitter_without_overflow() {
+        let profile = NetProfile {
+            base_delay_us: u64::MAX - 10,
+            jitter_us: u64::MAX,
+            ..NetProfile::default()
+        };
+        let mut sim = NetworkSim::new(1, profile);
+        sim.send(100, 0, 0, PacketFlags::default(), b"hi");
+        let mut delivered = 0usize;
+        sim.deliver(u64::MAX, |_| delivered += 1);
+        assert_eq!(delivered, 1);
     }
 }

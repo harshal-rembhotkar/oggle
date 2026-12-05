@@ -85,7 +85,10 @@ impl Channels {
     }
 }
 
-/// Opus frame duration. The pipeline standardizes on 20 ms (ADR-006).
+/// Opus frame duration.
+///
+/// The pipeline defaults to 20 ms, balancing voice quality, packet overhead, low latency,
+/// and compatibility with 20 ms VAD frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum FrameDuration {
     /// 10 ms.

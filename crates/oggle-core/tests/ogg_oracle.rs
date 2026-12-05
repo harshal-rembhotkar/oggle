@@ -1,4 +1,4 @@
-//! Cross-validation against the independent `ogg` crate (ADR-002).
+//! Cross-validation of `oggle-core::ogg` against the independent `ogg` crate.
 
 use std::io::Cursor;
 

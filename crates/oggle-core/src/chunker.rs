@@ -171,6 +171,11 @@ impl<V: Vad> Chunker<V> {
         &self.gate
     }
 
+    /// Returns `true` while the chunker is inside an active speech segment.
+    pub fn in_speech(&self) -> bool {
+        self.gate.is_speech()
+    }
+
     /// Resets chunker and VAD state without reallocating.
     pub fn reset(&mut self) {
         self.gate.reset();

@@ -1,3 +1,7 @@
+//! Criterion microbenchmarks for `oggle-core` hot-path components.
+
+#![allow(missing_docs)]
+
 use std::io::{self, Write};
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};

@@ -262,6 +262,9 @@ impl Encoder {
     /// Encodes one frame of interleaved `i16` PCM into `out`; returns the packet length.
     pub fn encode(&mut self, pcm: &[i16], out: &mut [u8]) -> Result<usize, CodecError> {
         self.check_frame(pcm.len())?;
+        if out.is_empty() {
+            return Err(CodecError::BufferTooSmall);
+        }
         let samples = (self.frame_len / self.cfg.channels.count()) as c_int;
         let max = i32::try_from(out.len()).unwrap_or(i32::MAX);
         // SAFETY: `pcm` holds exactly `samples * channels` values; `out` is writable for
@@ -281,6 +284,9 @@ impl Encoder {
     /// Encodes one frame of interleaved `f32` PCM (nominal range ±1.0).
     pub fn encode_f32(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, CodecError> {
         self.check_frame(pcm.len())?;
+        if out.is_empty() {
+            return Err(CodecError::BufferTooSmall);
+        }
         let samples = (self.frame_len / self.cfg.channels.count()) as c_int;
         let max = i32::try_from(out.len()).unwrap_or(i32::MAX);
         // SAFETY: as in `encode`.
@@ -506,6 +512,14 @@ mod tests {
                 got: 10
             })
         ));
+        assert_eq!(
+            enc.encode(&[0; 320], &mut []),
+            Err(CodecError::BufferTooSmall)
+        );
+        assert_eq!(
+            enc.encode_f32(&[0.0; 320], &mut []),
+            Err(CodecError::BufferTooSmall)
+        );
         let mut dec = Decoder::new(SampleRate::Hz16000, Channels::Mono).unwrap();
         let mut out = vec![0i16; dec.max_frame_len()];
         assert!(dec.decode(Some(&[0xFF, 0xFF, 0xFF]), &mut out).is_err());

@@ -159,6 +159,7 @@ pub struct JitterBuffer {
     mask: usize,
     min_frames: usize,
     max_frames: usize,
+    init_frames: usize,
     target_frames: usize,
     current_delay_frames: usize,
     buffered: usize,
@@ -179,8 +180,16 @@ pub struct JitterBuffer {
 
 impl JitterBuffer {
     /// Creates a jitter buffer and preallocates all packet slots.
-    pub fn new(cfg: JitterConfig) -> Self {
+    ///
+    /// Non-finite or negative `jitter_multiplier` values are sanitized safely.
+    pub fn new(mut cfg: JitterConfig) -> Self {
         let frame_us = cfg.frame_duration_us.max(1_000);
+        cfg.frame_duration_us = frame_us;
+        cfg.jitter_multiplier = if cfg.jitter_multiplier.is_finite() {
+            cfg.jitter_multiplier.max(0.0)
+        } else {
+            JitterConfig::default().jitter_multiplier
+        };
         let cap = cfg
             .capacity_slots
             .max(16)
@@ -204,14 +213,12 @@ impl JitterBuffer {
         };
 
         Self {
-            cfg: JitterConfig {
-                frame_duration_us: frame_us,
-                ..cfg
-            },
+            cfg,
             slots: slots.into_boxed_slice(),
             mask: cap - 1,
             min_frames,
             max_frames,
+            init_frames,
             target_frames: init_frames,
             current_delay_frames: init_frames,
             buffered: 0,
@@ -259,7 +266,8 @@ impl JitterBuffer {
             s.occupied = false;
         }
         self.buffered = 0;
-        self.current_delay_frames = self.target_frames;
+        self.target_frames = self.init_frames;
+        self.current_delay_frames = self.init_frames;
         self.playout_seq = None;
         self.buffering = true;
         self.buffer_start_us = 0;
@@ -269,7 +277,10 @@ impl JitterBuffer {
         self.jitter_ewma_us = 0.0;
         self.jitter_window_pos = 0;
         self.jitter_window_len = 0;
-        self.stats = JitterStats::default();
+        self.stats = JitterStats {
+            target_depth_frames: self.init_frames,
+            ..JitterStats::default()
+        };
     }
 
     /// Inserts an arriving packet at virtual/monotonic time `now_us`. Allocation-free.
@@ -302,7 +313,7 @@ impl JitterBuffer {
         if delta < 0 {
             // While still priming, allow an earlier-sequenced packet arriving out of order
             // to pull `playout_seq` back if it fits within capacity.
-            if self.buffering && (-delta as usize) < self.slots.len() / 2 {
+            if self.buffering && (delta.unsigned_abs() as usize) < self.slots.len() / 2 {
                 self.playout_seq = Some(seq);
                 self.store_slot(seq, timestamp_48k, flags, payload, now_us);
                 return PushOutcome::Stored;
@@ -438,9 +449,9 @@ impl JitterBuffer {
 
     fn update_jitter(&mut self, arrival_us: u64, ts_us: u64) {
         if let (Some(prev_arr), Some(prev_ts)) = (self.last_arrival_us, self.last_ts_us) {
-            let d_arr = arrival_us as i64 - prev_arr as i64;
-            let d_ts = ts_us as i64 - prev_ts as i64;
-            let transit_diff = (d_arr - d_ts).unsigned_abs();
+            let d_arr = i128::from(arrival_us) - i128::from(prev_arr);
+            let d_ts = i128::from(ts_us) - i128::from(prev_ts);
+            let transit_diff = d_arr.abs_diff(d_ts).min(u128::from(u64::MAX)) as u64;
             // RFC 3550 §6.4.1 EWMA: J <- J + (|D| - J) / 16
             self.jitter_ewma_us += (transit_diff as f64 - self.jitter_ewma_us) / 16.0;
 
@@ -539,5 +550,34 @@ mod tests {
         let st = jb.stats();
         assert_eq!(st.fec_frames, 1);
         assert_eq!(st.plc_frames, 1);
+    }
+
+    #[test]
+    fn push_handles_i32_min_seq_wrap_and_huge_timestamp_jump() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            jitter_multiplier: f64::NAN,
+            ..JitterConfig::default()
+        });
+        assert_eq!(
+            jb.push(0, 0, PacketFlags::default(), &[0x08, 0], 0),
+            PushOutcome::Stored
+        );
+        // `seq = 0x8000_0000` produces `delta == i32::MIN`; must not panic on negation,
+        // and huge `timestamp_48k` jump must not overflow jitter arithmetic.
+        assert_eq!(
+            jb.push(
+                0x8000_0000,
+                u64::MAX,
+                PacketFlags::default(),
+                &[0x08, 1],
+                20_000
+            ),
+            PushOutcome::Late
+        );
+        // After jitter spikes, reset() must restore initial target depth.
+        jb.reset();
+        assert_eq!(jb.target_depth_frames(), 2);
+        assert_eq!(jb.buffered_frames(), 0);
+        assert_eq!(jb.playout_seq(), None);
     }
 }
